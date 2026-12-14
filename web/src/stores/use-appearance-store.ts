@@ -5,6 +5,7 @@ import { DEFAULT_UPDATE_ANNOUNCEMENT, normalizeUpdateAnnouncement } from "@/lib/
 import type { PublicAppearance } from "@/services/api/appearance";
 import { composeDocumentTitle } from "@/lib/document-title";
 import { applySkinTheme, DEFAULT_CLASSIC_SKIN, normalizeSkinDefinition } from "@/lib/skin-themes";
+import { applyThemeBrandVariables, applyThemePackCanvas } from "@/themes/apply";
 import { useDocumentTitleStore } from "@/stores/use-document-title-store";
 
 export const DEFAULT_PUBLIC_APPEARANCE: PublicAppearance = {
@@ -56,7 +57,7 @@ function documentTitleFor(appearance: PublicAppearance) {
     return composeDocumentTitle({ pageTitle, brandName: appearance.brandName, seoTitle: appearance.seoTitle, attentionCount, attentionLabel });
 }
 
-// 页面名称或后台提醒变化时只改标题；外观解析前保持首屏的中性标题。
+// 页面名称或后台提醒变化时只改标题；外观解析前使用默认 SEO 标题。
 useDocumentTitleStore.subscribe(() => {
     if (typeof document === "undefined" || !useAppearanceStore.getState().resolved) return;
     document.title = documentTitleFor(useAppearanceStore.getState().appearance);
@@ -119,6 +120,8 @@ function normalizeAppearanceCopy(value: unknown, fallback: string, allowEmpty = 
 
 export function commitPublicAppearance(value?: Partial<PublicAppearance> | null) {
     const appearance = normalizePublicAppearance(value);
+    applyThemePackCanvas(appearance.activeSkin.id);
+    applyThemeBrandVariables(appearance.brandName);
     useAppearanceStore.getState().setAppearance(appearance);
     applySkinTheme(appearance.activeSkin, typeof document !== "undefined" && document.documentElement.classList.contains("dark") ? "dark" : "light");
     applyAppearanceMetadata(appearance);
@@ -146,6 +149,10 @@ export function applyAppearanceMetadata(appearance: PublicAppearance, targetDocu
         targetDocument.head.appendChild(favicon);
     }
     favicon.href = appearanceLogoURL(appearance, targetDocument.documentElement.classList.contains("dark") ? "dark" : "light");
+    // 后台配置的 Logo 可能是 PNG / WebP / SVG，服务端写的 type、sizes 不再适用，
+    // 留着会让浏览器按错误的格式声明挑图。图标本身已由服务端按外观渲染。
+    favicon.removeAttribute("type");
+    favicon.removeAttribute("sizes");
 
     const location = targetDocument.defaultView?.location;
     if (location && (location.protocol === "http:" || location.protocol === "https:")) {

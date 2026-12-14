@@ -1,3 +1,4 @@
+import { assertMediaSettings, resolvedMediaConfig } from "@/lib/media-settings";
 import type { ThinkingRequest } from "@/lib/text-thinking";
 import { createClientUUID } from "@/lib/client-id";
 import { normalizeAudioFormatForConfig, normalizeAudioVoiceForConfig } from "@/lib/audio-generation";
@@ -6,9 +7,10 @@ import { getMediaBlob } from "@/services/file-storage";
 import { getImageBlob } from "@/services/image-storage";
 import { resourceIdFromStorageKey, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
 import { createGenerationTask, waitForGenerationTask, type GenerationTask, type CreateTaskInput } from "@/services/api/task-center";
-import { modelCapabilityConfigFor } from "@/lib/model-capabilities";
+import { modelCapabilityConfigFor, referenceMediaLimitError } from "@/lib/model-capabilities";
 import { grokImagePromptLimitError } from "@/lib/grok-image-prompt-limit";
 import { resolveGenerationWorkflowExecution, type GenerationWorkflowExecution } from "@/lib/generation-workflow-execution";
+import { isVolcengineArkImageProtocol, isVolcengineArkVideoProtocol } from "@/lib/model-protocols";
 import { isArkPlanBaseUrl } from "@/lib/seedance-video";
 import { resolveVideoOperation } from "@/lib/model-selection";
 import { logicalModelIDForConfig, modelOptionName, resolveModelChannel, resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-store";
@@ -16,6 +18,7 @@ import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 import { buildBackendToolRequests, type ResponseFunctionTool, type ResponseInputMessage, type ToolChoice, type ToolResponseResult } from "@/services/api/image";
 import { assertAgentExchangeBudget } from "@/lib/canvas/agent-context-budget";
+import { parseLayeredGenerationMetadata } from "@/lib/canvas/canvas-image-layers";
 
 export { logicalModelIDForConfig };
 
@@ -29,6 +32,7 @@ export type BackendGenerationResult = {
     audio?: { dataUrl: string; storageKey?: string; durationMs?: number; bytes?: number; mimeType?: string; format?: string };
     audios?: Array<{ dataUrl: string; storageKey?: string; durationMs?: number; bytes?: number; mimeType?: string; format?: string }>;
     text?: string;
+    assetId?: string;
     toolCalls?: Array<{ id: string; type: "function"; function: { name: string; arguments: string }; thoughtSignature?: string }>;
     reasoning?: string;
 };
@@ -251,11 +255,31 @@ async function prepareGenerationReferences({
     referenceAudios = [],
     mask,
 }: Pick<BackendGenerationTaskOptions, "config" | "mode" | "referenceImages" | "referenceVideos" | "referenceAudios" | "mask">): Promise<PreparedGenerationReferences> {
+    if (mode === "video" && (referenceVideos.length > 0 || referenceAudios.length > 0) && !logicalModelIDForConfig(config) && !resolveGenerationWorkflowExecution(config, mode)) {
+        const references = modelCapabilityConfigFor(config, config.model).video?.references;
+        if (references) {
+            const issue =
+                referenceMediaLimitError(
+                    "video",
+                    references,
+                    referenceVideos.map((video) => video.durationMs),
+                ) ||
+                referenceMediaLimitError(
+                    "audio",
+                    references,
+                    referenceAudios.map((audio) => audio.durationMs),
+                );
+            if (issue) throw new Error(issue);
+        }
+    }
     // asset:// 仅视频生成可用；Agent Plan Seedream 与 Seedance 共用 /api/plan/v3，不能按 BaseURL 误判。
     const preferArkAssetUrl = mode === "video" && usesArkVideoAssetReference(config);
+    const requiresAudioReference = mode === "audio" && (config.audioMode === "unified_edit" || (config.audioMode !== "tts" && referenceAudios.length > 0));
+    if (requiresAudioReference && referenceAudios.length === 0) throw new Error("全能配音需要连接参考音频；请检查音频是否已连接，或切换为文本朗读");
     const preparedImages = await Promise.all(referenceImages.map((image) => prepareBackendImageReference(image, preferArkAssetUrl)));
     const preparedVideos = await Promise.all(referenceVideos.map(prepareBackendMediaReference));
-    const preparedAudios = await Promise.all(referenceAudios.map(prepareBackendMediaReference));
+    const effectiveAudios = mode === "audio" && config.audioMode === "tts" ? [] : referenceAudios;
+    const preparedAudios = await Promise.all(effectiveAudios.map(prepareBackendMediaReference));
     const preparedMask = mask ? await prepareBackendImageReference(mask, false) : undefined;
     return { referenceImages: preparedImages, referenceVideos: preparedVideos, referenceAudios: preparedAudios, mask: preparedMask };
 }
@@ -264,8 +288,8 @@ async function prepareGenerationReferences({
 // 跳过可信素材上传同步（适合已录入方舟素材 ID 的素材，例如被授权的真人像素材）。
 function usesArkVideoAssetReference(config: AiConfig) {
     const interfaceType = resolveModelRequestConfig(config, config.model).interfaceType;
-    if (interfaceType === "volcengine-ark-video" || interfaceType === "volcengine-ark-agent-plan-video") return true;
-    if (interfaceType === "volcengine-ark-image" || interfaceType === "volcengine-ark-agent-plan-image") return false;
+    if (isVolcengineArkVideoProtocol(interfaceType)) return true;
+    if (isVolcengineArkImageProtocol(interfaceType)) return false;
     return isArkPlanBaseUrl(config.baseUrl || "");
 }
 
@@ -292,14 +316,16 @@ export async function prepareBackendGenerationTask(options: BackendGenerationTas
 }
 
 function backendGenerationTaskInput(options: BackendGenerationTaskOptions, prepared: PreparedGenerationReferences): CreateTaskInput {
-    const { projectId, mode, prompt, config, metadata } = options;
+    const { projectId, mode, prompt, metadata } = options;
+    const config = resolveGenerationWorkflowExecution(options.config, mode) ? options.config : resolvedMediaConfig(options.config, mode);
     const videoOperation = generationOperation(options);
+    const layeredGeneration = mode === "image" ? parseLayeredGenerationMetadata(metadata?.layeredGeneration, modelCapabilityConfigFor(config, config.model).image?.layeredGeneration) : null;
     const workflow = resolveGenerationWorkflowExecution(config, mode);
     const logicalModelId = workflow ? "" : logicalModelIDForConfig(config);
     return {
         ...(projectId ? { projectId } : {}),
         type: `canvas_${mode}`,
-        operation: mode === "video" ? videoOperation : mode,
+        operation: mode === "video" ? videoOperation : layeredGeneration ? "layered_generation" : mode,
         prompt,
         ...(workflow ? { provider: workflow.provider } : {}),
         model: workflow?.taskModel || config.model,
@@ -309,7 +335,8 @@ function backendGenerationTaskInput(options: BackendGenerationTaskOptions, prepa
             prompt,
             ...(workflow ? { execution: workflowPublicExecution(workflow) } : {}),
             config: backendProviderConfig(config, mode),
-            capabilityOptions: logicalModelId ? logicalCapabilityOptions(config, mode) : undefined,
+            ...(layeredGeneration ? { layering: layeredGeneration } : {}),
+            capabilityOptions: logicalModelId ? { ...logicalCapabilityOptions(config, mode), ...(layeredGeneration ? { layerCount: layeredGeneration.layerCount } : {}) } : layeredGeneration ? { layerCount: layeredGeneration.layerCount } : undefined,
             textHistory: options.textHistory,
             ...(mode === "text" ? { textOptions: { stream: options.streamText !== false, ...(options.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : {}) } } : {}),
             referenceImages: prepared.referenceImages,
@@ -317,6 +344,7 @@ function backendGenerationTaskInput(options: BackendGenerationTaskOptions, prepa
             referenceAudios: prepared.referenceAudios,
             mask: prepared.mask,
             metadata: generationMetadata(config, {
+                ...(mode === "video" ? { videoEditOperation: videoOperation } : {}),
                 ...metadata,
                 ...(options.clientOperationId ? { clientOperationId: options.clientOperationId } : {}),
                 ...(options.retryOf ? { retryOf: options.retryOf } : {}),
@@ -361,7 +389,7 @@ async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAud
 }
 
 async function prepareBackendImageReference(image: ReferenceImage, preferArkAssetUrl = false) {
-    if (preferArkAssetUrl && image.arkAssetId) return backendImageReference(image, { url: `asset://${image.arkAssetId}` });
+    if (preferArkAssetUrl && image.arkAssetId) return backendImageReference(image, { url: `asset://${image.arkAssetId}`, sourceResourceId: resourceIdFromStorageKey(image.storageKey) || undefined });
     if (resourceIdFromStorageKey(image.storageKey)) return backendImageReference(image, { storageKey: image.storageKey });
     const sourceUrl = image.url || image.dataUrl;
     if (/^https?:\/\//i.test(sourceUrl)) return backendImageReference(image, { url: sourceUrl });
@@ -384,6 +412,7 @@ function backendImageReference(image: ReferenceImage, override: Partial<Referenc
         dataUrl: "",
         url: override.url,
         storageKey: override.storageKey,
+        ...(override.sourceResourceId ? { sourceResourceId: override.sourceResourceId } : {}),
         ...(image.bytes ? { bytes: image.bytes } : {}),
         ...(image.width ? { width: image.width } : {}),
         ...(image.height ? { height: image.height } : {}),
@@ -409,21 +438,27 @@ function backendMediaReference<T extends ReferenceVideo | ReferenceAudio>(media:
 }
 
 export function backendProviderConfig(config: AiConfig, mode: BackendGenerationMode = "image") {
+    if (!resolveGenerationWorkflowExecution(config, mode)) {
+        assertMediaSettings(config, mode);
+        config = resolvedMediaConfig(config, mode);
+    }
     const requestConfig = resolveModelRequestConfig(config, config.model);
     const workflow = resolveGenerationWorkflowExecution(config, mode);
     if (workflow) return workflowProviderConfig(config, requestConfig, workflow);
+    const profile = modelCapabilityConfigFor(config, config.model);
     const generationOptions = {
-        ...(mode === "image" ? { imageParameters: imageParameterRequest(modelCapabilityConfigFor(config, config.model).image!, config, true) } : {}),
-        size: config.size,
+        ...(mode === "image" ? { imageParameters: imageParameterRequest(profile.image!, config, true) } : {}),
+        size: (mode === "image" && profile.image?.size.parameter === "none") || (mode === "video" && !profile.video?.ratios.length) ? undefined : config.size,
         imageResolution: omittedImageQuality(config.imageResolution),
         quality: omittedImageQuality(config.quality),
-        transparentBackground: config.transparentBackground,
+        transparentBackground: mode === "image" && !profile.image?.transparentBackground.supported ? undefined : config.transparentBackground,
         count: config.count,
-        videoSeconds: config.videoSeconds,
-        vquality: config.vquality,
-        videoGenerateAudio: config.videoGenerateAudio,
-        videoWatermark: config.videoWatermark,
+        videoSeconds: mode === "video" && profile.video?.durationSupported === false ? undefined : config.videoSeconds,
+        vquality: mode === "video" && !profile.video?.resolutions.length ? undefined : config.vquality,
+        videoGenerateAudio: mode === "video" && !profile.video?.generateAudio.supported ? undefined : config.videoGenerateAudio,
+        videoWatermark: mode === "video" && !profile.video?.watermark.supported ? undefined : config.videoWatermark,
         videoArkPrivateAssetUpload: config.videoArkPrivateAssetUpload,
+        audioMode: config.audioMode,
         audioVoice: normalizeAudioVoiceForConfig(config, config.audioVoice),
         audioFormat: normalizeAudioFormatForConfig(config, config.audioFormat),
         audioSpeed: config.audioSpeed,
@@ -468,6 +503,7 @@ function workflowProviderConfig(config: AiConfig, requestConfig: ReturnType<type
         videoGenerateAudio: config.videoGenerateAudio,
         videoWatermark: config.videoWatermark,
         videoArkPrivateAssetUpload: config.videoArkPrivateAssetUpload,
+        audioMode: config.audioMode,
         audioVoice: normalizeAudioVoiceForConfig(config, config.audioVoice),
         audioFormat: normalizeAudioFormatForConfig(config, config.audioFormat),
         audioSpeed: config.audioSpeed,
@@ -522,7 +558,7 @@ function omittedImageQuality(value: string | undefined) {
     const normalized = String(value || "")
         .trim()
         .toLowerCase();
-    return normalized === "auto" || normalized === "any" ? undefined : value;
+    return !normalized || normalized === "auto" || normalized === "any" ? undefined : value;
 }
 
 export function parseBackendGenerationResult(task: GenerationTask): BackendGenerationResult {

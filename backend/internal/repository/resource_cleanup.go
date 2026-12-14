@@ -26,7 +26,7 @@ func (r *Repository) DeleteDetachedResources(resources []model.Resource, deletio
 	}
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		var current []model.Resource
-		query := tx.Where("id IN ?", resourceIDs)
+		query := tx.Where("id IN ?", resourceIDs).Order("id")
 		if r.Dialect() == "postgres" {
 			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
 		}
@@ -35,6 +35,9 @@ func (r *Repository) DeleteDetachedResources(resources []model.Resource, deletio
 		}
 		if len(current) != len(resources) {
 			return ErrResourceCleanupSetChanged
+		}
+		if err := New(tx).requireNoTaskResourceReferences(current); err != nil {
+			return err
 		}
 		// The service performs exact JSON parsing before entering this transaction.
 		// This conservative second check closes the common race where an Asset or
@@ -67,6 +70,13 @@ func (r *Repository) DeleteDetachedResources(resources []model.Resource, deletio
 				}
 			}
 		}
+		logReferences, err := New(tx).APICallLogResourceReferences("", resourceIDs)
+		if err != nil {
+			return err
+		}
+		if len(logReferences) > 0 {
+			return ErrResourceCleanupStillReferenced
+		}
 		for _, check := range []struct {
 			model any
 			query string
@@ -74,6 +84,7 @@ func (r *Repository) DeleteDetachedResources(resources []model.Resource, deletio
 			{&model.Announcement{}, "image_resource_id IN ?"},
 			{&model.AnnouncementImageDraft{}, "resource_id IN ?"},
 			{&model.AssetRepresentation{}, "resource_id IN ?"},
+			{&model.CreationConversationResource{}, "resource_id IN ?"},
 			{&model.VoiceProfile{}, "sample_resource_id IN ?"},
 			{&model.ShotArtifact{}, "resource_id IN ?"},
 			// 短剧表直接持有参考图、段视频、尾帧、成片与历史版本，不出现在任何 JSON 文档里。

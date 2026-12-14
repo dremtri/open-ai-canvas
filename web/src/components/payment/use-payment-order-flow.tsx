@@ -11,10 +11,12 @@ import { paymentOrderGrantLabel } from "@/lib/payment-order-grant";
 import { closePaymentOrder, createPaymentOrder, formatPaymentAmount, getPaymentOrder, queryPaymentOrder, refreshPaymentCheckout, type PaymentOrder } from "@/services/api/payments";
 
 function grantedText(order: PaymentOrder) {
+    if (order.productKind === "membership") return translate("membership.confirmed");
     return order.productKind === "storage" ? translate("account.payment.grantedStorage") : translate("account.payment.grantedCredits");
 }
 
 function notGrantedText(order: PaymentOrder) {
+    if (order.productKind === "membership") return translate("account.payment.orderClosed");
     return order.productKind === "storage" ? translate("account.payment.closedStorage") : translate("account.payment.closedCredits");
 }
 
@@ -60,11 +62,11 @@ export function usePaymentOrderFlow({ onGranted }: { onGranted: (order: PaymentO
         idempotencyKey.current = "";
     };
 
-    const start = async (productId: string, providerId: string, method?: string) => {
+    const start = async (productId: string, providerId: string, method?: string, membershipVersion?: string) => {
         setCreating(true);
         try {
             if (!idempotencyKey.current) idempotencyKey.current = createClientUUID();
-            const result = await createPaymentOrder({ productId, providerId, ...(method ? { method } : {}), idempotencyKey: idempotencyKey.current });
+            const result = await createPaymentOrder({ productId, providerId, method, membershipVersion, idempotencyKey: idempotencyKey.current });
             idempotencyKey.current = "";
             setOrder(result.order);
             await settle(result.order);
@@ -117,7 +119,7 @@ export function usePaymentOrderFlow({ onGranted }: { onGranted: (order: PaymentO
             const result = await closePaymentOrder(order.id);
             setOrder(result.order);
             if (result.order.status === "credited") await settle(result.order);
-            else message.success(t("account.payment.orderClosed"));
+            else if (result.order.status === "closed") message.success(t("account.payment.orderClosed"));
         } catch (error) {
             message.error(error instanceof Error ? error.message : t("account.payment.closeFailed"));
         } finally {
@@ -145,7 +147,15 @@ export function usePaymentOrderFlow({ onGranted }: { onGranted: (order: PaymentO
         <AppModal
             open={open}
             title={
-                order?.status === "credited" ? (order.productKind === "storage" ? t("account.payment.storageDone") : t("account.payment.topupDone")) : order?.checkout.mode === "qr_code" ? t("account.payment.scanTitle") : t("account.payment.confirmTitle")
+                order?.status === "credited"
+                    ? order.productKind === "membership"
+                        ? t("membership.confirmed")
+                        : order.productKind === "storage"
+                          ? t("account.payment.storageDone")
+                          : t("account.payment.topupDone")
+                    : order?.checkout.mode === "qr_code"
+                      ? t("account.payment.scanTitle")
+                      : t("account.payment.confirmTitle")
             }
             centered
             width={430}
@@ -168,11 +178,21 @@ export function usePaymentOrderFlow({ onGranted }: { onGranted: (order: PaymentO
                     <p>
                         {order.productName} · {paymentOrderGrantLabel(order)}
                     </p>
+                    {order.membershipStartsAt && order.membershipEndsAt && (
+                        <p>
+                            {new Date(order.membershipStartsAt).toLocaleString()} – {new Date(order.membershipEndsAt).toLocaleString()}
+                        </p>
+                    )}
                     {order.status === "pending" && order.checkout.mode === "qr_code" && order.checkout.value ? (
                         <>
                             <PaymentCheckoutCode value={order.checkout.value} />
                             <span>{t("account.payment.scanHint")}</span>
                         </>
+                    ) : null}
+                    {order.status === "pending" && order.checkout.mode === "redirect" && order.checkout.url ? (
+                        <Button type="primary" href={order.checkout.url}>
+                            {t("account.payment.continuePayment")}
+                        </Button>
                     ) : null}
                     <PaymentStatus order={order} now={clock} />
                 </div>
@@ -180,7 +200,7 @@ export function usePaymentOrderFlow({ onGranted }: { onGranted: (order: PaymentO
         </AppModal>
     );
 
-    return { creating, start, showOrder, resetIdempotency, dialog };
+    return { order, creating, start, showOrder, resetIdempotency, dialog };
 }
 
 function PaymentStatus({ order, now }: { order: PaymentOrder; now: number }) {
@@ -188,6 +208,7 @@ function PaymentStatus({ order, now }: { order: PaymentOrder; now: number }) {
     if (order.status === "credited") return <div className="workspace-wallet-payment-status is-success">{grantedText(order)}</div>;
     if (order.status === "closed") return <div className="workspace-wallet-payment-status">{notGrantedText(order)}</div>;
     if (order.status === "create_failed") return <div className="workspace-wallet-payment-status is-error">{t("account.payment.createCheckoutFailed")}</div>;
+    if (order.status === "closing" || order.status === "created") return <div className="workspace-wallet-payment-status">{t(`account.payment.status.${order.status}`)}</div>;
     const remaining = Math.max(0, Math.floor((new Date(order.expiresAt).getTime() - now) / 1000));
     const hours = Math.floor(remaining / 3600);
     const minutes = Math.floor((remaining % 3600) / 60);
@@ -196,7 +217,7 @@ function PaymentStatus({ order, now }: { order: PaymentOrder; now: number }) {
 }
 
 function paymentFooter(order: PaymentOrder | null, loading: boolean, close: () => void, cancel: () => Promise<void>, query: () => Promise<void>, retry: () => Promise<void>) {
-    if (order?.status === "pending")
+    if (order && ["created", "pending", "closing"].includes(order.status))
         return [
             <Button key="cancel" danger disabled={loading} onClick={() => void cancel()}>
                 {translate("account.payment.closeOrder")}
@@ -207,8 +228,8 @@ function paymentFooter(order: PaymentOrder | null, loading: boolean, close: () =
         ];
     if (order?.status === "create_failed")
         return [
-            <Button key="close" onClick={close}>
-                {translate("account.payment.later")}
+            <Button key="cancel" danger disabled={loading} onClick={() => void cancel()}>
+                {translate("account.payment.closeOrder")}
             </Button>,
             <Button key="retry" type="primary" loading={loading} onClick={() => void retry()}>
                 {translate("account.payment.regenerate")}

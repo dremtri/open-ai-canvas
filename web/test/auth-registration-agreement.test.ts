@@ -9,14 +9,14 @@ describe("注册服务协议", () => {
         const source = read("components/auth/auth-login-form.tsx");
         const passwordIndex = source.indexOf('aria-label={t("auth.register.confirmPassword")}');
         const agreementIndex = source.indexOf("Checkbox checked={agreementAccepted}");
-        const submitIndex = source.indexOf('htmlType="submit"');
+        const submitIndex = source.indexOf('htmlType="submit"', agreementIndex);
 
         expect(passwordIndex).toBeGreaterThanOrEqual(0);
         expect(agreementIndex).toBeGreaterThan(passwordIndex);
         expect(submitIndex).toBeGreaterThan(agreementIndex);
         expect(source).toContain("[agreementAccepted, setAgreementAccepted] = useState(false)");
         expect(source).toContain("(Boolean(pending) && !agreementAccepted)");
-        expect(source).toContain("if (submitting || retryCountdown > 0) return;");
+        expect(source).toMatch(/if \([^\n]*retryCountdown > 0[^\n]*\) return;/);
     });
 
     test("一体表单注册与 Linux.do 注册传递同意状态", () => {
@@ -62,7 +62,8 @@ describe("注册服务协议", () => {
         expect(zhCatalog).toContain("读取注册设置失败，暂时无法确认服务协议名称与条款。");
         expect(login).toContain("onClick={onReloadSettings}");
         // 协议入口只在拿到设置后渲染，读不到配置就不展示协议名。
-        expect(login).toContain("{settings && (pending || canRegister) ? (");
+        expect(login).toContain("const showAgreement = Boolean(settings && (pending || canRegister || showOIDC));");
+        expect(login).toContain("{showAgreement ? (");
     });
 
     test("公开认证设置暴露协议字段，管理接口可回传协议正文", () => {
